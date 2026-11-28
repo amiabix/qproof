@@ -37,7 +37,7 @@ pub const TENSOR_LEN: [usize; 11] = [
 /// Positions in [`LAYER_TENSORS`] of the seven projections, in the order
 /// `qwen_common::run_with` numbers them (q, k, v, o, gate, up, down), and
 /// their (rows, columns).
-const PROJECTIONS: [(usize, usize, usize); 7] = [
+pub const PROJECTIONS: [(usize, usize, usize); 7] = [
     (9, 4096, 2560),
     (6, 1024, 2560),
     (10, 1024, 2560),
@@ -50,6 +50,8 @@ const INPUT_LN: usize = 0;
 const POST_LN: usize = 4;
 const K_NORM: usize = 5;
 const Q_NORM: usize = 8;
+/// Positions in [`LAYER_TENSORS`] of the norm tensors, in the order [`execute_streamed`] takes them.
+pub const NORMS: [usize; 4] = [INPUT_LN, Q_NORM, K_NORM, POST_LN];
 
 pub struct Outcome {
     pub receipt: Receipt,
@@ -355,27 +357,8 @@ pub fn execute_batched(
     sha: Sha,
     kernel: ProjectBatch,
 ) -> Result<Outcome, &'static str> {
-    if record.len() < FIXED || &record[..8] != MAGIC {
-        return Err("magic");
-    }
-    let id = |at: usize| -> Hash { record[at..at + 32].try_into().unwrap() };
-    let (model, request) = (id(8), id(72));
-    let index = u32_at(record, 104);
-    let positions = u32_at(record, 108);
-    if index as usize >= LAYERS || !(1..=40_960).contains(&positions) {
-        return Err("layer index or positions");
-    }
-    // Header n_out carries R: the prompt is the first T - R + 1 positions.
-    let predictions = u32_at(record, 112 + 44);
-    if !(1..=positions).contains(&predictions) {
-        return Err("prediction window");
-    }
-    let profile = layer_profile(positions, predictions);
-    if record[112..FIXED] != profile {
-        return Err("arithmetic profile");
-    }
-    let t = positions as usize;
-    let act_bytes = t * DIM as usize * 4;
+    let (_, positions, _) = check_fixed(record)?;
+    let act_bytes = positions as usize * DIM as usize * 4;
     let expected = FIXED + act_bytes + TENSOR_LEN.iter().map(|n| 2 * n).sum::<usize>();
     if record.len() != expected {
         return Err("record length");
@@ -387,15 +370,83 @@ pub fn execute_batched(
         *slot = &record[at..at + 2 * n];
         at += 2 * n;
     }
+    execute_streamed(
+        &record[..FIXED],
+        x_bytes,
+        NORMS.map(|k| tensors[k]),
+        sha,
+        &mut |members, x, cols, outs, digests| {
+            let mut matrices = [&record[..0]; 3];
+            for (k, &m) in members.iter().enumerate() {
+                matrices[k] = tensors[PROJECTIONS[m].0];
+                digests[k] = sha(matrices[k]);
+            }
+            kernel(x, cols, &matrices[..members.len()], outs);
+            Ok(())
+        },
+    )
+}
 
-    let digests: Vec<Hash> = tensors.iter().map(|t| sha(t)).collect();
+/// Magic, layer index, positions, prediction window and arithmetic profile of a
+/// record's first [`FIXED`] bytes: (index, positions, predictions).
+pub fn check_fixed(record: &[u8]) -> Result<(u32, u32, u32), &'static str> {
+    if record.len() < FIXED || &record[..8] != MAGIC {
+        return Err("magic");
+    }
+    let index = u32_at(record, 104);
+    let positions = u32_at(record, 108);
+    if index as usize >= LAYERS || !(1..=40_960).contains(&positions) {
+        return Err("layer index or positions");
+    }
+    // Header n_out carries R: the prompt is the first T - R + 1 positions.
+    let predictions = u32_at(record, 112 + 44);
+    if !(1..=positions).contains(&predictions) {
+        return Err("prediction window");
+    }
+    if record[112..FIXED] != layer_profile(positions, predictions) {
+        return Err("arithmetic profile");
+    }
+    Ok((index, positions, predictions))
+}
+
+/// The projections of [`execute_streamed`]: `claim(members, x, cols, outs, digests)` sets
+/// `outs[k]` (`positions x rows`) to projection `members[k]` (q, k, v, o, gate, up, down
+/// numbering) of `x` (`positions x cols` FP32 bits), as [`ProjectBatch`] does for the raw
+/// BF16 matrix, and `digests[k]` to SHA-256 of exactly that matrix. Called once per
+/// `qwen_common::BATCH_GROUPS` entry, in order; the first error ends the claims.
+pub type ProjectStream<'a> =
+    &'a mut dyn FnMut(&[usize], &[u32], usize, &mut [&mut [f32]], &mut [Hash]) -> Result<(), &'static str>;
+
+/// [`execute_batched`] with the record in parts: `fixed` is its first [`FIXED`] bytes,
+/// `x_bytes` the input activation, `norms` the raw BF16 tensors in [`NORMS`] order, and
+/// `claim` supplies the projections and their matrix digests. Same checks, same receipt.
+pub fn execute_streamed(
+    fixed: &[u8],
+    x_bytes: &[u8],
+    norms: [&[u8]; 4],
+    sha: Sha,
+    claim: ProjectStream,
+) -> Result<Outcome, &'static str> {
+    let (index, positions, predictions) = check_fixed(fixed)?;
+    let t = positions as usize;
+    if fixed.len() != FIXED
+        || x_bytes.len() != t * DIM as usize * 4
+        || (0..4).any(|k| norms[k].len() != 2 * TENSOR_LEN[NORMS[k]])
+    {
+        return Err("record length");
+    }
+    let id = |at: usize| -> Hash { fixed[at..at + 32].try_into().unwrap() };
+    let (model, request) = (id(8), id(72));
+    let mut digests = [[0; 32]; 11];
+    for (k, n) in NORMS.iter().zip(norms) {
+        digests[*k] = sha(n);
+    }
     let role = Role::Layer(index);
-    let weights = weights_root(role, &digests);
     let input = activation_root(sha, model, request, index, positions, x_bytes)?;
 
     let mut seg: Vec<u32> = Vec::with_capacity(16 + t * DIM as usize + 2 * 2560 + 256);
     seg.extend(
-        profile
+        fixed[112..]
             .chunks_exact(4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
     );
@@ -406,28 +457,35 @@ pub fn execute_batched(
         }
         seg.push(v);
     }
-    for k in [INPUT_LN, Q_NORM, K_NORM, POST_LN] {
-        seg.extend(widen(tensors[k]).map(f32::to_bits));
+    for n in norms {
+        seg.extend(widen(n).map(f32::to_bits));
     }
     // SAFETY: u32 to bytes reinterpretation; the Vec outlives the slice.
     let seg_bytes = unsafe { std::slice::from_raw_parts(seg.as_ptr().cast::<u8>(), 4 * seg.len()) };
 
-    let mut claim = |group: usize, x: &[f32], outs: &mut [&mut [f32]]| {
+    let mut result = Ok(());
+    let mut run_claim = |group: usize, x: &[f32], outs: &mut [&mut [f32]]| {
         let members = qwen_common::BATCH_GROUPS[group];
         assert_eq!(outs.len(), members.len(), "projection group");
         let cols = PROJECTIONS[members[0]].2;
         assert_eq!(x.len(), t * cols, "projection input shape");
-        let mut matrices = [&record[..0]; 3];
         for (k, &m) in members.iter().enumerate() {
-            let (slot, rows, c) = PROJECTIONS[m];
+            let (_, rows, c) = PROJECTIONS[m];
             assert_eq!((c, outs[k].len()), (cols, t * rows), "projection shape");
-            matrices[k] = tensors[slot];
+        }
+        if result.is_err() {
+            return;
         }
         // SAFETY: f32 to u32 reinterpretation of the same memory.
         let bits = unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u32>(), x.len()) };
-        kernel(bits, cols, &matrices[..members.len()], outs);
+        let mut got = [[0; 32]; 3];
+        result = claim(members, bits, cols, outs, &mut got[..members.len()]);
+        for (&m, d) in members.iter().zip(got) {
+            digests[PROJECTIONS[m].0] = d;
+        }
     };
-    let output = qwen_common::run_layer_batched(seg_bytes, qwen_common::dot_soft, &mut claim);
+    let output = qwen_common::run_layer_batched(seg_bytes, qwen_common::dot_soft, &mut run_claim);
+    result?;
     if output.len() != t * DIM as usize || output.iter().any(|v| !v.is_finite()) {
         return Err("nonfinite or misshapen output");
     }
@@ -441,7 +499,7 @@ pub fn execute_batched(
             predictions,
             input,
             output: out_root,
-            weights,
+            weights: weights_root(role, &digests),
         },
         output,
     })

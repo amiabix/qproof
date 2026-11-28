@@ -10,4 +10,4 @@ publish = false
 pci-dotf8 = { path = "../dotf8" }
 pci-layer = { path = "../layer", features = ["instruct-2507"] }
 qwen-common = { path = "../../common" }
-sha2 = "0.10.9"
+sha2 = { version = "0.10.9", features = ["compress"] }

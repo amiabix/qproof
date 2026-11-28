@@ -133,3 +133,26 @@ Native experiments on the saved 39-position request gave three results.
 To replay the first two experiments, point PCI_RECORD_DIR at the archived projection captures and QPROOF_WORK at the prepared request package, then run
 `cargo test --release --manifest-path harness/negation-decoder/Cargo.toml --lib -- --ignored --nocapture`
 with both variables exported. The two test names are `matrix_sumcheck::layer_zero_key_projection` and `fallback_rows::frozen_request`. The final-layer experiment uses the native decoder-tail diagnostic with arguments `RUN_DIR batch22 all 32 8`.
+
+### Losslessly packed decoder pairs
+
+The experimental `decoder-pair` guest runs two consecutive layers with the pinned exact kernel. Its public digest uses the same two ordered layer receipts as the raw grouped guest. The scheduled 42-leaf roster still uses the single-layer program. Using paired proofs in an aggregate requires enrolling the pair program and recurser and checking the complete 18-pair roster.
+
+`pack-pair` accepts two prepared decoder packets or two framed v1 layer records. It retains the first input activation and passes the first output directly into the second layer. For each projection it encodes the 15 most frequent BF16 exponents in four bits, with a literal escape. The guest decodes 16 rows at a time into a reused 304 KiB buffer and hashes the original BF16 bytes as it computes. Each tensor hash contributes to the original per-layer weight root.
+
+```sh
+cargo run --release --locked --manifest-path harness/negation-decoder/Cargo.toml --bin pack-pair -- \
+  "$WORK/inputs/layer00.stdin" "$WORK/inputs/layer01.stdin" pair.stdin
+```
+
+Run the full-size parity and mutation test with `cargo test --release --locked --manifest-path harness/negation-decoder/Cargo.toml --test paired -- --ignored`. The smaller block-decoder regression runs in the default suite.
+
+Packing alone skips inference. Add `--check` for a standalone comparison against the raw pair. If a checked request package already supplies both receipt digests, derive the expected public digest from those receipts as described above and compare the guest output with it.
+
+Native replay of all 18 packed pairs matched the receipt digests for all 36 layers on the frozen request.
+
+For layers 0 and 1 of the frozen 39-position request, the packed input is 303,288,056 bytes (289.24 MiB). The existing K-batched raw pair is 405,161,392 bytes (386.39 MiB). The packed and raw guests can have different execution costs because the packed guest computes all seven projections exactly. Both input formats exceed a 256 MiB input setting.
+
+On the first pair, raw and packed ASM execution both returned `7498e880fb9648e8db56906325d6118a72e956b4d194a51bddb2ed564c3b1504`, derived independently from the two frozen layer digests. The raw K-batched guest took 347.73 seconds and the packed exact guest took 350.31 seconds on the same host, one run each. A native counting allocator recorded 48,002,289 bytes of cumulative allocations inside the packed pair with the software dot backend, excluding the input packet. This measures allocation requests, not prover memory or memory-planner slots.
+
+On Omarchy's RTX 4080 Laptop, the packed GPU proof attempt was killed at the benchmark's 12 GiB host-memory cap during ASM service startup, after prover warm-up. The run produced no proof or measured planner peak. This cap is a property of the benchmark host. It does not establish the memory requirement of a verified pair.

@@ -146,6 +146,11 @@ impl<'a> Prepared<'a> {
         Self::prepare::<true>(x, cols)
     }
 
+    /// For [`Kernel::project_rows_bf16`]: `x` must already hold BF16 values.
+    pub fn bf16(x: &'a [u32], cols: usize) -> Self {
+        Self::prepare::<false>(x, cols)
+    }
+
     fn prepare<const LOW_CHUNK: bool>(x: &'a [u32], cols: usize) -> Self {
         assert!(cols > 0 && x.len() % cols == 0, "activation shape");
         let mut lo = Vec::with_capacity(if LOW_CHUNK { x.len() } else { 0 });
@@ -217,12 +222,13 @@ impl<D: DotF8> Kernel<D> {
         }
     }
 
-    /// As [`Kernel::project`], with the Mac BF16 lanes; `x` must hold BF16 values.
-    fn project_lanes(&mut self, x: &Prepared, matrix: &[u8], out: &mut [f32]) {
+    /// As [`Kernel::project`], with the Mac BF16 lanes, on a block of rows: sets
+    /// `out[t * stride + r]` for block row `r`. `x` comes from [`Prepared::bf16`].
+    pub fn project_rows_bf16(&mut self, x: &Prepared, matrix: &[u8], out: &mut [f32], stride: usize) {
         let cols = x.cols;
         assert!(cols % LANES == 0 && matrix.len() % (2 * cols) == 0, "matrix shape");
         let rows = matrix.len() / (2 * cols);
-        assert_eq!(out.len(), x.positions * rows, "output shape");
+        assert!(rows <= stride && (x.positions == 0 || out.len() >= (x.positions - 1) * stride + rows), "output shape");
         for v in [&mut self.wd, &mut self.wmeta] {
             v.resize(cols, 0);
         }
@@ -244,7 +250,7 @@ impl<D: DotF8> Kernel<D> {
                         &x.x[at.clone()],
                     );
                 }
-                out[t * rows + r] = qwen_common::finish_bf16_dot(acc);
+                out[t * stride + r] = qwen_common::finish_bf16_dot(acc);
             }
         }
     }
@@ -254,9 +260,11 @@ impl<D: DotF8> Kernel<D> {
     pub fn project_group_bf16(&mut self, x: &[u32], cols: usize, matrices: &[&[u8]], outs: &mut [&mut [f32]]) {
         assert_eq!(matrices.len(), outs.len(), "group shape");
         let xb: Vec<u32> = x.iter().map(|&v| qwen_common::bf16_value(f32::from_bits(v)).to_bits()).collect();
-        let p = Prepared::prepare::<false>(&xb, cols);
+        let p = Prepared::bf16(&xb, cols);
         for (m, o) in matrices.iter().zip(outs.iter_mut()) {
-            self.project_lanes(&p, m, o);
+            let rows = m.len() / (2 * cols);
+            assert_eq!(o.len(), p.positions * rows, "output shape");
+            self.project_rows_bf16(&p, m, o, rows);
         }
     }
 

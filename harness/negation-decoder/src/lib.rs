@@ -273,11 +273,16 @@ pub fn execute_group<B: AsRef<[u8]>>(
     if !matches!(width, 2 | 9) {
         return Err("unsupported decoder group width");
     }
+    group(width, || run_layer(next().as_ref(), sha, exact), sha)
+}
+
+/// The group checks and public digest of [`execute_group`] over `width` layers from `layer`.
+fn group(width: u8, mut layer: impl FnMut() -> Result<Boundary>, sha: Sha) -> Result<[u8; 32]> {
     let mut public = b"qproof/decoder-group/v1".to_vec();
     public.push(width);
     let mut previous: Option<Boundary> = None;
     for _ in 0..width {
-        let layer = run_layer(next().as_ref(), sha, exact)?;
+        let layer = layer()?;
         if let Some(prev) = &previous {
             if layer.index != prev.index + 1 || layer.input != prev.output {
                 return Err("disconnected decoder group");
@@ -426,6 +431,7 @@ mod tests {
     }
 }
 
+pub mod paired;
 #[cfg(test)]
 mod fallback_rows;
 #[cfg(test)]

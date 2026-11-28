@@ -58,3 +58,9 @@ test = false
 name = "decoder-group"
 required-features = ["negation"]
 path = "src/bin/decoder_group.rs"
+
+[[bin]]
+test = false
+name = "decoder-pair"
+required-features = ["negation"]
+path = "src/bin/decoder_pair.rs"

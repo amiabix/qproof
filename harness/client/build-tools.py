@@ -18,7 +18,10 @@ def main():
     p.add_argument('tool', choices=['client', 'aggregate-host'])
     p.add_argument('backend', type=Path, help='directory containing source/{verifier,sdk} and proofman-common')
     p.add_argument('out', type=Path, help='Cargo target and release binaries directory')
+    p.add_argument('--instruct-2507', action='store_true', help='build the client for the 5,000,000 RoPE release')
     a = p.parse_args()
+    if a.instruct_2507 and a.tool != 'client':
+        p.error('--instruct-2507 applies to the client')
     client = Path(__file__).resolve().parent
     backend = a.backend.resolve()
     out = a.out.resolve()
@@ -61,7 +64,8 @@ def main():
             text = text.replace(json.dumps(dependency['path']), json.dumps(str(path), ensure_ascii=False))
         (member / 'Cargo.toml').write_text(text)
         shutil.copyfile(source / 'Cargo.lock', workspace / 'Cargo.lock')
-        subprocess.run(['cargo', 'build', '--locked', '--release', '-p', package],
+        features = ['--features', 'instruct-2507'] if a.instruct_2507 else []
+        subprocess.run(['cargo', 'build', '--locked', '--release', '-p', package, *features],
                        cwd=workspace, env={**os.environ, 'CARGO_TARGET_DIR': str(out)}, check=True)
 
 

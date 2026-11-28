@@ -4,6 +4,7 @@
 //!
 //! pci-aggregate-host EMBED.elf LAYER.elf HEAD.elf --work WORK OUT_DIR
 //!
+//! Set PCI_WINNER_RANGE=1 for the role-bound winner-range recurser (HEAD.elf is the winner guest).
 //! Environment: ZISK_HOME must hold `provingKey` (a link to the pinned
 //! setup-rec key); the recurser is written under `$ZISK_HOME/recurser`.
 //! Writes OUT_DIR/aggregate.proof.bin, OUT_DIR/recurser.verkey.json and
@@ -44,9 +45,12 @@ fn roster(work: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
 async fn main() -> Result<(), Box<dyn Error>> {
     let a: Vec<String> = std::env::args().collect();
     if a.len() != 7 {
-        return Err("usage: pci-aggregate-host EMBED.elf LAYER.elf HEAD.elf (PROOF_A PROOF_B | --work WORK) OUT_DIR".into());
+        return Err("usage: pci-aggregate-host EMBED.elf LAYER.elf HEAD.elf (PROOF_A PROOF_B | --work WORK | --setup-only --) OUT_DIR".into());
     }
-    let paths = if a[4] == "--work" {
+    let setup_only = a[4] == "--setup-only" && a[5] == "--";
+    let paths = if setup_only {
+        Vec::new()
+    } else if a[4] == "--work" {
         roster(Path::new(&a[5]))?
     } else {
         vec![PathBuf::from(&a[4]), PathBuf::from(&a[5])]
@@ -59,12 +63,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let circuits = std::env::var_os("PCI_RECURSION_CIRCUITS")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(RECURSION));
+    let normalize = match std::env::var_os("PCI_WINNER_RANGE").as_deref() {
+        None => "normalize.circom",
+        Some(mode) if mode == "1" => "normalize-winner.circom",
+        Some(_) => return Err("PCI_WINNER_RANGE must be 1 when set".into()),
+    };
     let recurser = AggregationProgramBuilder::new(
         CircomCircuit::from_path(circuits.join("aggregate.circom"))?,
         5,
     )
     .programs(&[&embed, &layer, &head])
-    .normalize(CircomCircuit::from_path(circuits.join("normalize.circom"))?)
+    .normalize(CircomCircuit::from_path(circuits.join(normalize))?)
     .build()?;
     eprintln!("recurser_id {}", recurser.recurser_id());
 
@@ -78,6 +87,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         vk.vk
     );
     std::fs::write(out.join("recurser.verkey.json"), format!("{:?}\n", vk.vk))?;
+
+    if setup_only {
+        return Ok(());
+    }
 
     let t = Instant::now();
     let mut steps = Vec::with_capacity(2 * paths.len() - 1);

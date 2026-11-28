@@ -17,3 +17,6 @@ zisk-verifier = { path = "/home/abix/dot-f8-sm-20261120/gpu-final-8x/source/veri
 
 [dev-dependencies]
 pci-dotf8 = { path = "../../dotf8" }
+
+[features]
+instruct-2507 = ["pci-layer/instruct-2507"]

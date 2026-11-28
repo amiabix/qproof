@@ -200,7 +200,7 @@ fn joins_emulated_qwen_transcript() {
         let file = match kind {
             Kind::Embed => case.join("records/embed.output"),
             Kind::Layer => layers.join(format!("layer{:02}.output", i - 1)),
-            Kind::Head => case.join(format!("records/head-{:05}.output", i - 1 - pci_receipts::LAYERS)),
+            Kind::Head | Kind::WinnerRange => case.join(format!("records/head-{:05}.output", i - 1 - pci_receipts::LAYERS)),
         };
         let bytes = std::fs::read(file).unwrap();
         assert_eq!(bytes.len(), 256);
@@ -209,4 +209,34 @@ fn joins_emulated_qwen_transcript() {
         Ok(())
     }).unwrap();
     assert_eq!(stmt.predicted, bundle.reply);
+}
+
+#[test]
+#[ignore = "requires PCI_EMBED_PROOF and PCI_LEAF_RELEASE"]
+fn proof_cli_requires_both_the_role_and_the_exact_program_key() {
+    let proof = std::env::var_os("PCI_EMBED_PROOF").unwrap();
+    let mut release = json(&PathBuf::from(std::env::var_os("PCI_LEAF_RELEASE").unwrap()));
+    let dir = std::env::temp_dir().join(format!("pci-leaf-key-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let pins = Pins::from_json(&release).unwrap();
+    let facts = verify_zisk_leaf(&std::fs::read(&proof).unwrap(), &pins.setup_vk, &pins.embed_programs).unwrap();
+    let write_key = |name: &str, words: [u64; 4]| {
+        let path = dir.join(name);
+        std::fs::write(&path, words.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>()).unwrap();
+        path
+    };
+    let matched = write_key("matched", facts.program_vk);
+    let mut other = facts.program_vk;
+    other[0] ^= 1;
+    let different = write_key("different", other);
+    release["programs"]["embed"].as_array_mut().unwrap().push(serde_json::json!(other));
+    let pins_path = dir.join("release.json");
+    std::fs::write(&pins_path, serde_json::to_vec(&release).unwrap()).unwrap();
+    for (kind, key, expected) in [("embed", &matched, true), ("embed", &different, false), ("layer", &matched, false)] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_pci-client"))
+            .args(["proof", "--kind", kind, "--proof"]).arg(&proof)
+            .arg("--release").arg(&pins_path).arg("--program-key").arg(key).output().unwrap();
+        assert_eq!(result.status.success(), expected, "{}", String::from_utf8_lossy(&result.stderr));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -5,10 +5,10 @@
 //! pci-client rows    --model DIR --inventory INV --out rows.json
 //! pci-client release --inventory INV --rows rows.json --shard-log2 S --setup-vk VK.json
 //!                    --embed-vkey A.verkey.bin[,..] --layer-vkey B.verkey.bin[,..] --head-vkey C.verkey.bin[,..]
-//!                    --out release.json
+//!                    [--winner-vkey W.verkey.bin --winner-log2 15 --winner-recurser-vk VK.json] --out release.json
 //! pci-client request --nonce HEX64 --prompt 1,2 --max-reply N --out request.json
-//! pci-client prepare --model DIR --inventory INV --release R --request Q --reply 3,4 --a36 FILE --out DIR [--shards a-b]
-//! pci-client proof   --release R --kind embed|layer|head --proof FILE [--digest HEX64]
+//! pci-client prepare --model DIR --inventory INV --release R --request Q --reply 3,4 --a36 FILE --out DIR [--shards a-b] [--winner-scores scores.json]
+//! pci-client proof   --release R --kind embed|layer|head|winner-range --proof FILE [--digest HEX64] [--program-key FILE]
 //! pci-client assemble --expected expected.json --layers LAYER_BUNDLE.json --proofs DIR --out DIR
 //!   (layer receipts from a pci-layer-bundle/v1 file; a child without NAME.proof.bin in DIR gets "proof": null)
 //! pci-client check-prepared --release R --request Q --bundle DIR --digests ORDERED_HEX_LINES
@@ -133,6 +133,15 @@ fn release_cmd(o: &Opts) -> Res<()> {
         embed_programs: vks("embed-vkey")?,
         layer_programs: vks("layer-vkey")?,
         head_programs: vks("head-vkey")?,
+        winner: if ["winner-vkey", "winner-log2", "winner-recurser-vk"].iter().any(|k| o.0.contains_key(*k)) {
+            Some(WinnerPins {
+                programs: vks("winner-vkey")?,
+                log2: o.0.get("winner-log2").map_or(Ok(15), |s| s.parse()).map_err(|_| "winner-log2")?,
+                recurser_vk: o.0.get("winner-recurser-vk").map(|s| {
+                    serde_json::from_value(load_json(Path::new(s))?).map_err(|e| e.to_string())
+                }).transpose()?,
+            })
+        } else { None },
     };
     let v = pins.to_json();
     Pins::from_json(&v)?;
@@ -159,6 +168,21 @@ fn prepare_cmd(o: &Opts) -> Res<()> {
     let req = ClientRequest::from_json(&load_json(&o.path("request")?)?)?;
     let reply = ids(o.get("reply")?)?;
     let (_, r, t, _) = check_request(&pins, &req, &reply).map_err(|e| format!("{e:?}"))?;
+    let winner_scores: Option<Vec<u32>> = o.0.get("winner-scores").map(|s| {
+        serde_json::from_value(load_json(Path::new(s))?).map_err(|e| e.to_string())
+    }).transpose()?;
+    if winner_scores.is_some() != pins.winner.is_some() {
+        return Err("winner release and --winner-scores must be used together".into());
+    }
+    if let Some(scores) = &winner_scores
+        && (!(1..=32).contains(&r) || scores.len() != reply.len()
+            || !scores.iter().copied().all(valid_winner_score))
+    {
+        return Err("winner guest requires 1 to 32 predictions with one finite BF16 score per prediction as FP32 bits".into());
+    }
+    if inv.checkpoint != pins.checkpoint || inv.digest(NORM)? != pins.norm_sha256 {
+        return Err("checkpoint or final norm differs from the release".into());
+    }
     let ck = Checkpoint::open(&o.path("model")?)?;
     let tied = ck.authenticated(&inv, TIED)?;
     let norm = ck.authenticated(&inv, NORM)?;
@@ -188,19 +212,43 @@ fn prepare_cmd(o: &Opts) -> Res<()> {
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .collect();
-    let n = head::shard_count(pins.shard_log2);
+    let input = pci_receipts::activation_root(model, request, 36, t, &a36).map_err(|e| format!("{e:?}"))?;
+    let log2 = pins.winner.as_ref().map_or(pins.shard_log2, |w| w.log2);
+    let n = head::shard_count(log2);
     let (lo, hi) = match o.0.get("shards") {
         Some(s) => {
             let (a, b) = s.split_once('-').ok_or("--shards a-b")?;
-            (a.parse().map_err(|_| "shards")?, b.parse::<u32>().map_err(|_| "shards")? + 1)
+            let first = a.parse::<u32>().map_err(|_| "shards")?;
+            let last = b.parse::<u32>().map_err(|_| "shards")?;
+            if first > last || last >= n { return Err("shards outside roster".into()); }
+            (first, last + 1)
         }
         None => (0, n),
     };
     let mut shard_receipts = vec![];
     for k in lo..hi.min(n) {
-        let rec = head::encode(model, suite, request, pins.shard_log2, k, r, &a36, &norm, &tied, &tree);
-        let h = head::execute(&rec, sha)?;
+        let rec = head::encode(model, suite, request, log2, k, r, &a36, &norm, &tied, &tree);
         let name = format!("head-{k:05}");
+        if let Some(scores) = &winner_scores {
+            let first = k << log2;
+            let mut w = WinnerRange {
+                first, end: first + head::shard_rows(log2, k), positions: t, first_prediction: t-r,
+                predictions: r, seen: 0, input, weights: pins.head_weights(),
+                winners: reply.iter().copied().zip(scores.iter().copied()).collect(),
+            };
+            w.seen = w.expected_seen();
+            let mut packet = Vec::with_capacity(8 + 8 * scores.len() + rec.len());
+            packet.extend_from_slice(b"QWING001");
+            for (id, score) in &w.winners {
+                packet.extend(id.to_le_bytes());
+                packet.extend(score.to_le_bytes());
+            }
+            packet.extend(rec);
+            write_stdin(&out.join(format!("{name}.stdin")), &packet)?;
+            expected.push(json!({"name":name,"digest":hex(&w.digest(model,suite,request)), "receipt":w.to_json()}));
+            continue;
+        }
+        let h = head::execute(&rec, sha)?;
         write_stdin(&out.join(format!("{name}.stdin")), &rec)?;
         expected.push(json!({"name": name, "digest": hex(&h.digest), "receipt": shard_to_json(&h.receipt)}));
         shard_receipts.push(h.receipt);
@@ -209,10 +257,10 @@ fn prepare_cmd(o: &Opts) -> Res<()> {
         "model": hex(&model), "suite": hex(&suite), "request": hex(&request),
         "positions": t, "predictions": r, "reply": reply,
         "a0_root": hex(&e.receipt.output),
-        "a36_root": hex(&pci_receipts::activation_root(model, request, 36, t, &a36).map_err(|e| format!("{e:?}"))?),
+        "a36_root": hex(&input),
         "children": expected,
     });
-    if lo == 0 && hi >= n {
+    if winner_scores.is_none() && lo == 0 && hi >= n {
         let predicted = head::combine(&shard_receipts)?;
         info["predicted"] = json!(predicted);
         info["predicted_matches_reply"] = json!(predicted == reply);
@@ -228,10 +276,16 @@ fn proof_cmd(o: &Opts) -> Res<()> {
         "embed" => Kind::Embed,
         "layer" => Kind::Layer,
         "head" => Kind::Head,
+        "winner-range" => Kind::WinnerRange,
         k => return Err(format!("kind {k}")),
     };
     let proof = std::fs::read(o.path("proof")?).map_err(|e| e.to_string())?;
-    let digest = Zisk { pins: &pins }.verify(kind, &proof)?;
+    let expected_key = o.0.get("program-key").map(|path| verkey_bin(path)).transpose()?;
+    let facts = Zisk { pins: &pins }.verify_leaf(kind, &proof)?;
+    if expected_key.is_some_and(|key| key != facts.program_vk) {
+        return Err("verified program VK differs from --program-key".into());
+    }
+    let digest = facts.digest;
     if let Ok(want) = o.get("digest") {
         if unhex(want)? != digest {
             return Err(format!("proof verified but its digest {} is not {want}", hex(&digest)));

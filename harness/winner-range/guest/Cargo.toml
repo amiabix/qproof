@@ -1,0 +1,18 @@
+[package]
+name = "qwen-winner-range"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+test = false
+name = "qwen-winner-range"
+path = "src/main.rs"
+
+[dependencies]
+pci-dotf8 = { path = "../../dotf8" }
+pci-f8-guests = { path = "../../f8-guests" }
+pci-receipts = { path = "../../receipts" }
+pci-stages = { path = "../../client/stages" }
+qwen-common = { path = "../../../common" }
+ziskos = { git = "https://github.com/amiabix/zisk", rev = "03acd848bf977086aebbd9beb5ebf0afc13e508c" }

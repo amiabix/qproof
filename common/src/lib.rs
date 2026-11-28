@@ -527,6 +527,20 @@ fn inv_freq(h: &Header) -> Vec<f32> {
             .map(|i| 1.0 / libm::powf(h.rope_theta, (2 * i) as f32 / hd as f32))
             .collect();
     }
+    if hd == 128 && h.rope_theta == 5e6 {
+        // Frozen arm64 FP32 inverse-frequency bits for Instruct-2507.
+        const INSTRUCT: [u32; 64] = [
+            1065353216, 1061760040, 1058936413, 1056470439, 1052983098, 1050242642, 1047602217, 1044217596,
+            1041557859, 1038748123, 1035463194, 1032881799, 1029907739, 1026719568, 1024214207, 1021080662,
+            1017986398, 1015554831, 1012266501, 1009263377, 1006903432, 1003464873, 1000550206, 998259773,
+            994675411, 991846595, 989391507, 985897756, 983152262, 980522405, 977131561, 974466934,
+            971667455, 968376488, 965790347, 962826240, 959632207, 957122241, 953998356, 950898404,
+            948462368, 945183413, 942174768, 939810486, 936381026, 933461001, 931166358, 927590827,
+            924756811, 922312630, 918812458, 916061916, 913442645, 910045568, 907376043, 904586837,
+            901289821, 898698926, 895744792, 892544887, 890030307, 886916101, 883810449, 881369935,
+        ];
+        return INSTRUCT.into_iter().map(f32::from_bits).collect();
+    }
     assert!(h.rope_theta == 1e6 && hd == 128);
     let mut f: Vec<f32> = (0..hd / 2)
         .map(|i| 1.0 / (libm::pow(1e6, ((2 * i) as f32 / 128.0) as f64) as f32))
@@ -547,15 +561,19 @@ const BF16_SIN_FIX: [(usize, usize, f32); 5] = [
 ];
 
 // Queries and keys at a given position share these angles across every head.
-fn rope_angles(flags: u32, pos: usize, inv_freq: &[f32], angles: &mut [(f32, f32)]) {
+fn rope_angles(h: &Header, pos: usize, inv_freq: &[f32], angles: &mut [(f32, f32)]) {
     for (i, (&freq, pair)) in inv_freq.iter().zip(angles).enumerate() {
         let a = pos as f32 * freq;
         let (c, s) = (libm::cosf(a), libm::sinf(a));
-        *pair = if flags & BF16_SERVING != 0 {
+        *pair = if h.flags & BF16_SERVING == 0 {
+            (c, s)
+        } else if h.rope_theta == 5e6 {
+            if (pos, i) == (25212, 39) {
+                (f32::from_bits(48893u32 << 16), f32::from_bits(16223u32 << 16))
+            } else { (bf16_value(c), bf16_value(s)) }
+        } else {
             let fix = BF16_SIN_FIX.iter().find(|f| f.0 == pos && f.1 == i);
             (bf16_value(c), fix.map_or(bf16_value(s), |f| f.2))
-        } else {
-            (c, s)
         };
     }
 }
@@ -733,7 +751,7 @@ fn layer(
         mm(0, &mut q[t * qd..][..qd], &ad, &wq, dim);
         mm(1, &mut k[t * kvd..][..kvd], &ad, &wk, dim);
         mm(2, &mut v[t * kvd..][..kvd], &ad, &wv, dim);
-        rope_angles(h.flags, t, &inv_freq, &mut angles);
+        rope_angles(&h, t, &inv_freq, &mut angles);
         for (heads, weight, buf) in [
             (h.heads, q_norm, &mut q[t * qd..][..qd]),
             (h.kv_heads, k_norm, &mut k[t * kvd..][..kvd]),
@@ -920,14 +938,14 @@ mod tests {
         let mut table = vec![0.0; 40960 * 128];
         for (p, row) in table.chunks_mut(128).enumerate() {
             row[..64].fill(1.0);
-            rope_angles(BF16_SERVING, p, &inv, &mut angles);
+            rope_angles(&h, p, &inv, &mut angles);
             rope(BF16_SERVING, row, &angles);
         }
         assert_eq!(bf16_hash(&table), 0xa2a58a382cad2e2e);
         // apply_rotary_pos_emb on 64 positions of 8 heads.
         let mut k = bf16_ramp(64 * 8 * 128, 37, 211, 105.0, 13.0);
         for (m, head) in k.chunks_mut(128).enumerate() {
-            rope_angles(BF16_SERVING, m / 8, &inv, &mut angles);
+            rope_angles(&h, m / 8, &inv, &mut angles);
             rope(BF16_SERVING, head, &angles);
         }
         assert_eq!(bf16_hash(&k), 0x13394d07c3274f70);
@@ -1063,7 +1081,7 @@ pub fn run_layer_batched(input: &[u8], dot: DotFn, claimed: ClaimedBatch) -> Vec
     }
     claimed(0, &xn, &mut [&mut q, &mut k, &mut v]);
     for t in 0..n {
-        rope_angles(h.flags, t, &inv_freq, &mut angles);
+        rope_angles(&h, t, &inv_freq, &mut angles);
         for (heads, weight, buf) in [
             (h.heads, q_norm, &mut q[t * qd..][..qd]),
             (h.kv_heads, k_norm, &mut k[t * kvd..][..kvd]),

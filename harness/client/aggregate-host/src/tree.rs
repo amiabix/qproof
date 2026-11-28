@@ -22,7 +22,7 @@ mod tests {
 
     #[test]
     fn full_rosters_have_the_expected_top_level_children() {
-        for (n, split) in [(2usize, 1), (3, 2), (112, 64), (334, 256)] {
+        for (n, split) in [(2usize, 1), (3, 2), (42, 32), (112, 64), (334, 256)] {
             let mut steps = Vec::new();
             plan(0, n, &mut steps);
             let mut ranges = Vec::new();

@@ -10,6 +10,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+pci-negation-decoder = { path = "../negation-decoder", optional = true }
 pci-dotf8 = { path = "../dotf8" }
 pci-layer = { path = "../layer" }
 pci-stages = { path = "../client/stages" }
@@ -30,6 +31,9 @@ test = false
 name = "projection-sample"
 path = "src/bin/projection_sample.rs"
 
+[features]
+negation = ["dep:pci-negation-decoder"]
+
 [profile.release]
 opt-level = 3
 
@@ -42,3 +46,9 @@ path = "src/bin/layer_bindonly.rs"
 test = false
 name = "head-batched"
 path = "src/bin/head_batched.rs"
+
+[[bin]]
+test = false
+name = "layer-negation"
+required-features = ["negation"]
+path = "src/bin/layer_negation.rs"

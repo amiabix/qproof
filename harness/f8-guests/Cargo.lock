@@ -778,6 +778,7 @@ version = "0.1.0"
 dependencies = [
  "pci-dotf8",
  "pci-layer",
+ "pci-negation-decoder",
  "pci-stages",
  "ziskos",
 ]
@@ -788,6 +789,16 @@ version = "0.1.0"
 dependencies = [
  "pci-receipts",
  "qwen-common",
+]
+
+[[package]]
+name = "pci-negation-decoder"
+version = "0.1.0"
+dependencies = [
+ "pci-dotf8",
+ "pci-layer",
+ "qwen-common",
+ "sha2",
 ]
 
 [[package]]

@@ -10,3 +10,6 @@ qwen-common = { path = "../../common" }
 
 [dev-dependencies]
 sha2 = "0.10.9"
+
+[features]
+instruct-2507 = ["pci-receipts/instruct-2507"]

@@ -251,9 +251,32 @@ pub struct Pins {
     pub embed_programs: Vec<[u64; 4]>,
     pub layer_programs: Vec<[u64; 4]>,
     pub head_programs: Vec<[u64; 4]>,
+    pub winner: Option<WinnerPins>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WinnerPins {
+    pub log2: u32,
+    pub programs: Vec<[u64; 4]>,
+    pub recurser_vk: Option<[u64; 4]>,
 }
 
 impl Pins {
+    fn check_winner_policy(&self) -> Res<()> {
+        if let Some(w) = &self.winner {
+            let other = self.embed_programs.iter().chain(&self.layer_programs).chain(&self.head_programs);
+            if !(head::MIN_LOG2..=15).contains(&w.log2)
+                || self.embed_programs.iter().any(|vk| self.layer_programs.contains(vk))
+                || w.recurser_vk.is_some_and(|key| key == self.setup_vk || other.clone().chain(&w.programs).any(|vk| *vk == key))
+                || w.programs.iter().any(|vk| self.embed_programs.contains(vk)
+                    || self.layer_programs.contains(vk) || self.head_programs.contains(vk))
+            {
+                return Err("winner range size or overlapping winner program key".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn suite(&self) -> Hash {
         suite_id(self.shard_log2)
     }
@@ -275,7 +298,7 @@ impl Pins {
 
     pub fn to_json(&self) -> Value {
         let h = |v: &[Hash]| v.iter().map(|x| hex(x)).collect::<Vec<_>>();
-        json!({
+        let mut release = json!({
             "format": "pci-client-release/v1",
             "checkpoint": hex(&self.checkpoint),
             "stage_weights": h(&self.stage_weights),
@@ -296,7 +319,13 @@ impl Pins {
                 "embed_weights": hex(&self.embed_weights()),
                 "head_weights": hex(&self.head_weights()),
             },
-        })
+        });
+        if let Some(w) = &self.winner {
+            release["programs"]["winner-range"] = json!({
+                "log2": w.log2, "programs": w.programs, "recurser_vk": w.recurser_vk,
+            });
+        }
+        release
     }
 
     pub fn from_json(v: &Value) -> Res<Self> {
@@ -317,7 +346,17 @@ impl Pins {
             .iter()
             .map(|x| unhex(x.as_str().unwrap_or("")))
             .collect::<Res<Vec<_>>>()?;
-        let p = object(&o["programs"], &["embed", "layer", "head"], "programs")?;
+        let mut roles = vec!["embed", "layer", "head"];
+        let winner = if let Some(v) = o["programs"].get("winner-range") {
+            roles.push("winner-range");
+            let w = object(v, &["log2", "programs", "recurser_vk"], "winner-range")?;
+            Some(WinnerPins {
+                log2: get_u32(w, "log2")?,
+                programs: serde_json::from_value(w["programs"].clone()).map_err(|e| e.to_string())?,
+                recurser_vk: serde_json::from_value(w["recurser_vk"].clone()).map_err(|e| e.to_string())?,
+            })
+        } else { None };
+        let p = object(&o["programs"], &roles, "programs")?;
         let vks = |k: &str| -> Res<Vec<[u64; 4]>> {
             p[k].as_array()
                 .ok_or(format!("programs.{k}"))?
@@ -337,7 +376,9 @@ impl Pins {
             embed_programs: vks("embed")?,
             layer_programs: vks("layer")?,
             head_programs: vks("head")?,
+            winner,
         };
+        pins.check_winner_policy()?;
         // The derived block is informational; it must agree with the pins.
         if pins.to_json()["derived"] != o["derived"] {
             return Err("release: derived values disagree with the pins".into());
@@ -383,6 +424,7 @@ pub enum Kind {
     Embed,
     Layer,
     Head,
+    WinnerRange,
 }
 
 /// Verifies one child proof and returns its authenticated 32-byte digest.
@@ -442,20 +484,74 @@ pub fn verify_zisk_leaf(
     })
 }
 
-impl ChildVerifier for Zisk<'_> {
-    fn verify(&self, kind: Kind, proof: &[u8]) -> Res<Hash> {
+impl Zisk<'_> {
+    pub fn verify_leaf(&self, kind: Kind, proof: &[u8]) -> Res<ProofFacts> {
         let approved = match kind {
             Kind::Embed => &self.pins.embed_programs,
             Kind::Layer => &self.pins.layer_programs,
             Kind::Head => &self.pins.head_programs,
+            Kind::WinnerRange => &self.pins.winner.as_ref().ok_or("winner program not enrolled")?.programs,
         };
-        verify_zisk_leaf(proof, &self.pins.setup_vk, approved).map(|f| f.digest)
+        verify_zisk_leaf(proof, &self.pins.setup_vk, approved)
+    }
+}
+
+impl ChildVerifier for Zisk<'_> {
+    fn verify(&self, kind: Kind, proof: &[u8]) -> Res<Hash> {
+        self.verify_leaf(kind, proof).map(|f| f.digest)
     }
 }
 
 // ------------------------------------------------------------------ bundle
 
+#[derive(Clone, Debug)]
+pub struct WinnerRange {
+    pub first: u32,
+    pub end: u32,
+    pub positions: u32,
+    pub first_prediction: u32,
+    pub predictions: u32,
+    pub seen: u32,
+    pub input: Hash,
+    pub weights: Hash,
+    pub winners: Vec<(u32, u32)>,
+}
+
+impl WinnerRange {
+    pub fn digest(&self, model: Hash, suite: Hash, request: Hash) -> Hash {
+        let mut h = Sha256::new();
+        h.update(b"qwen/winner-range/v1");
+        for hash in [model, suite, request, self.input, self.weights] { h.update(hash); }
+        for x in [self.first, self.end, self.positions, self.first_prediction, self.predictions, self.seen] {
+            h.update(x.to_le_bytes());
+        }
+        for (id, score) in &self.winners {
+            h.update(id.to_le_bytes());
+            h.update(score.to_le_bytes());
+        }
+        h.finalize().into()
+    }
+
+    pub fn expected_seen(&self) -> u32 {
+        self.winners.iter().take(32).enumerate().fold(0, |mask, (i, (id, _))| {
+            mask | (u32::from((self.first..self.end).contains(id)) << i)
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"kind":"winner-range", "first":self.first, "end":self.end,
+            "positions":self.positions, "first_prediction":self.first_prediction,
+            "predictions":self.predictions, "seen":self.seen, "input":hex(&self.input),
+            "weights":hex(&self.weights), "winners":self.winners})
+    }
+}
+
+pub fn valid_winner_score(bits: u32) -> bool {
+    bits & 0xffff == 0 && f32::from_bits(bits).is_finite()
+}
+
 pub enum ChildReceipt {
+    Winner(WinnerRange),
     Stage(Receipt),
     Shard(ShardReceipt),
 }
@@ -495,6 +591,17 @@ pub fn shard_to_json(r: &ShardReceipt) -> Value {
 
 fn receipt_from_json(v: &Value) -> Res<ChildReceipt> {
     let kind = v["kind"].as_str().ok_or("receipt kind")?;
+    if kind == "winner-range" {
+        let o = object(v, &["kind", "first", "end", "positions", "first_prediction", "predictions",
+            "seen", "input", "weights", "winners"], "winner range")?;
+        return Ok(ChildReceipt::Winner(WinnerRange {
+            first: get_u32(o, "first")?, end: get_u32(o, "end")?,
+            positions: get_u32(o, "positions")?, first_prediction: get_u32(o, "first_prediction")?,
+            predictions: get_u32(o, "predictions")?, seen: get_u32(o, "seen")?,
+            input: get_hash(o, "input")?, weights: get_hash(o, "weights")?,
+            winners: serde_json::from_value(o["winners"].clone()).map_err(|e| e.to_string())?,
+        }));
+    }
     if kind == "head-shard" {
         let o = object(
             v,
@@ -654,7 +761,10 @@ pub fn join(
     authenticate: &mut dyn FnMut(usize, Kind, &Hash) -> Result<(), Reject>,
 ) -> Result<Statement, Reject> {
     let (p, r, t, stopped) = check_request(pins, req, reply)?;
-    let shards = head::shard_count(pins.shard_log2) as usize;
+    pins.check_winner_policy().map_err(|_| Reject::Policy)?;
+    if pins.winner.is_some() && !(1..=32).contains(&r) { return Err(Reject::Length); }
+    let log2 = pins.winner.as_ref().map_or(pins.shard_log2, |w| w.log2);
+    let shards = head::shard_count(log2) as usize;
     if receipts.len() != 1 + LAYERS + shards {
         return Err(Reject::Roster(format!(
             "{} children, the roster is 1 + {LAYERS} + {shards}",
@@ -668,6 +778,7 @@ pub fn join(
     let feedback = &reply[..reply.len() - 1];
     let mut previous = consumed_root(&req.prompt, feedback);
     let mut shard_receipts = Vec::with_capacity(shards);
+    let mut transcript = None;
     for (i, receipt) in receipts.iter().enumerate() {
         let (kind, digest) = match (*receipt, i) {
             (ChildReceipt::Stage(rc), 0) if rc.role == Role::Embed => {
@@ -682,11 +793,15 @@ pub fn join(
                 }
                 (Kind::Layer, rc.digest(model, suite, request))
             }
-            (ChildReceipt::Shard(s), _) if i > LAYERS && s.shard as usize == i - 1 - LAYERS => {
+            (ChildReceipt::Shard(s), _) if pins.winner.is_none() && i > LAYERS && s.shard as usize == i - 1 - LAYERS => {
                 if s.weights != pins.head_weights() {
                     return Err(Reject::Weights(i));
                 }
                 (Kind::Head, s.digest(sha, model, suite, request))
+            }
+            (ChildReceipt::Winner(w), _) if pins.winner.is_some() && i > LAYERS => {
+                if w.weights != pins.head_weights() { return Err(Reject::Weights(i)); }
+                (Kind::WinnerRange, w.digest(model, suite, request))
             }
             _ => return Err(Reject::Roster(format!("child {i} has the wrong role or order"))),
         };
@@ -702,6 +817,23 @@ pub fn join(
                     return Err(Reject::Receipt(i, "input does not link to the previous output".into()));
                 }
                 previous = rc.output;
+            }
+            ChildReceipt::Winner(w) => {
+                let shard = (i - 1 - LAYERS) as u32;
+                let first = shard << log2;
+                if w.first != first || w.end != first + head::shard_rows(log2, shard)
+                    || w.input != previous || w.positions != t
+                    || (w.first_prediction, w.predictions) != (p - 1, r)
+                    || w.winners.len() != reply.len() || w.seen != w.expected_seen()
+                {
+                    return Err(Reject::Receipt(i, "winner range, mask, A36 or window".into()));
+                }
+                if !w.winners.iter().zip(reply).all(|(&(id, score), &token)| id == token && valid_winner_score(score))
+                    || transcript.is_some_and(|claims| claims != &w.winners)
+                {
+                    return Err(Reject::Prediction);
+                }
+                transcript = Some(&w.winners);
             }
             ChildReceipt::Shard(s) => {
                 let lo = s.shard << pins.shard_log2;
@@ -721,7 +853,10 @@ pub fn join(
             }
         }
     }
-    let predicted = head::combine(&shard_receipts).map_err(|_| Reject::Prediction)?;
+    let predicted = match transcript {
+        Some(claims) => claims.iter().map(|(id, _)| *id).collect(),
+        None => head::combine(&shard_receipts).map_err(|_| Reject::Prediction)?,
+    };
     if predicted != reply {
         return Err(Reject::Prediction);
     }
@@ -789,6 +924,15 @@ pub mod accumulator {
         (1, h(&limbs))
     }
 
+    pub fn winner_leaf(program_index: u64, digest: &Hash) -> Acc {
+        let mut words = [0; 9];
+        words[0] = program_index;
+        for (word, bytes) in words[1..].iter_mut().zip(digest.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap()) as u64;
+        }
+        (1, h(&words))
+    }
+
     pub fn node(a: &Acc, b: &Acc) -> Acc {
         let mut w = vec![a.0];
         w.extend(a.1);
@@ -798,21 +942,23 @@ pub mod accumulator {
     }
 
     pub fn fold(d: &[Hash]) -> Acc {
+        fold_leaves(&d.iter().map(leaf).collect::<Vec<_>>())
+    }
+
+    pub fn fold_leaves(d: &[Acc]) -> Acc {
         assert!(!d.is_empty());
         if d.len() == 1 {
-            return leaf(&d[0]);
+            return d[0];
         }
         let m = d.len().next_power_of_two() / 2;
-        node(&fold(&d[..m]), &fold(&d[m..]))
+        node(&fold_leaves(&d[..m]), &fold_leaves(&d[m..]))
     }
 }
 
 /// Compact verification: one aggregate proof from the pinned recurser over
 /// all children, plus the typed receipts (no child proofs). The recurser's
-/// allow-list admits only the approved embed/layer/head programs, and each
-/// program can only emit digests of its own role (domain-separated receipt
-/// encodings), so the aggregate's accumulator over the ordered digests stands
-/// for one verified child proof per roster slot.
+/// legacy accumulator binds role-specific receipt domains. A winner release also
+/// pins the recurser and includes the authenticated program index in every leaf.
 pub fn verify_compact(
     pins: &Pins,
     recurser_vk: &[u64; 4],
@@ -821,6 +967,14 @@ pub fn verify_compact(
     receipts: &[ChildReceipt],
     aggregate_proof: &[u8],
 ) -> Result<Statement, Reject> {
+    if let Some(w) = &pins.winner
+        && (w.recurser_vk.as_ref() != Some(recurser_vk)
+            || w.programs.is_empty()
+            || pins.layer_programs.is_empty()
+            || pins.embed_programs.is_empty())
+    {
+        return Err(Reject::Policy);
+    }
     let saved = zisk_verifier::decode_saved(aggregate_proof)
         .map_err(|e| Reject::Proof(usize::MAX, format!("malformed aggregate: {e}")))?;
     let v = zisk_verifier::verify(&saved.proof, recurser_vk)
@@ -829,12 +983,23 @@ pub fn verify_compact(
         return Err(Reject::Proof(usize::MAX, "not an aggregate of the pinned recurser".into()));
     }
     let refs: Vec<&ChildReceipt> = receipts.iter().collect();
-    let mut digests = Vec::with_capacity(receipts.len());
-    let s = join(pins, req, reply, &refs, &mut |_, _, d| {
-        digests.push(*d);
+    let mut leaves = Vec::with_capacity(receipts.len());
+    let s = join(pins, req, reply, &refs, &mut |_, kind, d| {
+        let leaf = if pins.winner.is_some() {
+            let index = match kind {
+                Kind::Embed => 0,
+                Kind::Layer => 1,
+                Kind::WinnerRange => 2,
+                Kind::Head => return Err(Reject::Policy),
+            };
+            accumulator::winner_leaf(index, d)
+        } else {
+            accumulator::leaf(d)
+        };
+        leaves.push(leaf);
         Ok(())
     })?;
-    let (n, acc) = accumulator::fold(&digests);
+    let (n, acc) = accumulator::fold_leaves(&leaves);
     if v.outputs[0] != n || v.outputs[1..5] != acc || v.outputs[5..].iter().any(|w| *w != 0) {
         return Err(Reject::Receipt(usize::MAX, "aggregate accumulator differs from the receipts".into()));
     }

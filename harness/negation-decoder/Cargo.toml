@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "pci-negation-decoder"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pci-dotf8 = { path = "../dotf8" }
+pci-layer = { path = "../layer", features = ["instruct-2507"] }
+qwen-common = { path = "../../common" }
+sha2 = "0.10.9"

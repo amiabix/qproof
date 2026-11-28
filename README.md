@@ -4,6 +4,7 @@ Proof Carrying Inference for Qwen3-4B on the ZisK zkVM. The harness uses the ori
 
 The 32-token prompt with eight predictions matched all 37 activation boundaries and every logit in native execution. On the 500-token prompt with 250 predictions, all greedy token IDs matched, but decode scores diverged. Full-model GPU proof generation remains unverified.
 
+- [Full greedy-reply harness and worker commands](harness/full-reply/README.md)
 - [Harness architecture and request verification](FULL_MODEL_HARNESS.md)
 - [Reference configuration and numerical parity](harness/measurements/QWEN_BF16_PARITY.md)
 - [Guest execution costs](harness/measurements/QWEN_FULL_MODEL_COST_1X1.md)

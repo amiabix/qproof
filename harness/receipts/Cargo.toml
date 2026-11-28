@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 sha2 = "0.10.9"
+
+[features]
+instruct-2507 = []

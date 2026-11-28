@@ -77,7 +77,7 @@ pub fn layer_profile(positions: u32, predictions: u32) -> [u8; 64] {
         128,
         VOCAB,
         positions,
-        1_000_000f32.to_bits(),
+        if cfg!(feature = "instruct-2507") { 5_000_000f32 } else { 1_000_000f32 }.to_bits(),
         1e-6f32.to_bits(),
         32, // qwen_common::BF16_SERVING
         predictions,

@@ -1,0 +1,8 @@
+# Global-winner vocabulary range guest and its independent packer. Own
+# workspace: the guest needs the dot_f8 ziskos pinned by harness/f8-guests.
+[workspace]
+members = ["guest", "pack"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3

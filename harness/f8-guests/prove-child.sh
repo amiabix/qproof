@@ -11,6 +11,11 @@ case "$child" in
     *) echo "invalid child name" >&2; exit 2 ;;
 esac
 : "${PROVER:?}" "${PROVING_KEY:?}" "${PCI_CLIENT:-${PINNED_VERIFY:?set PCI_CLIENT or PINNED_VERIFY}}"
+kind=$role
+if [[ $role == head ]]; then
+    kind=${PCI_HEAD_KIND:-head}
+    [[ $kind == head || $kind == winner-range ]] || { echo "invalid head proof kind" >&2; exit 2; }
+fi
 release=${CLIENT_RELEASE:-release.json}
 [[ -r $release ]] || { echo "missing approved release: $release" >&2; exit 1; }
 sha256sum --check "pins/$child.sha256"
@@ -42,12 +47,15 @@ fi
 keys=("$ZISK_CACHE_DIR"/*.verkey.bin)
 [[ ${#keys[@]} == 1 ]] || { echo "ambiguous program key for $role" >&2; exit 1; }
 # Rental packages carry the release. A client can supply its independent copy.
-python3 - "$release" "$role" "${keys[0]}" <<'PY'
+python3 - "$release" "$kind" "${keys[0]}" <<'PY'
 import json, struct, sys
 release = json.load(open(sys.argv[1]))
 with open(sys.argv[3], "rb") as f:
     key = list(struct.unpack("<4Q", f.read()))
-if release["setup_vk"] != json.load(open("setup.json")) or key not in release["programs"][sys.argv[2]]:
+approved = release["programs"][sys.argv[2]]
+if sys.argv[2] == "winner-range":
+    approved = approved["programs"]
+if release["setup_vk"] != json.load(open("setup.json")) or key not in approved:
     sys.exit("program key is not approved for this role and setup")
 PY
 flock -u 8
@@ -57,7 +65,7 @@ expected=$(cat "receipts/$child")
 [[ $expected =~ ^[0-9a-f]{64}0{448}$ ]] || { echo "bad receipt $child" >&2; exit 1; }
 verify() {
     if [[ -n ${PCI_CLIENT:-} ]]; then
-        "$PCI_CLIENT" proof --release "$release" --kind "$role" --proof "$1" --digest "${expected:0:64}" >"logs/$child.verify" 2>&1
+        "$PCI_CLIENT" proof --release "$release" --kind "$kind" --proof "$1" --program-key "${keys[0]}" --digest "${expected:0:64}" >"logs/$child.verify" 2>&1
         return
     fi
     "$PINNED_VERIFY" "$1" "$leaf" "${keys[0]}" "$expected" >"logs/$child.verify"

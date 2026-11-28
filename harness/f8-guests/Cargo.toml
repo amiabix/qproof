@@ -52,3 +52,9 @@ test = false
 name = "layer-negation"
 required-features = ["negation"]
 path = "src/bin/layer_negation.rs"
+
+[[bin]]
+test = false
+name = "decoder-group"
+required-features = ["negation"]
+path = "src/bin/decoder_group.rs"

@@ -74,3 +74,48 @@ The 39-position, 12-prediction request produced all 42 expected receipt digests.
 | 4 | 1,461,267,724 | 184,371,700,996 |
 
 The packer derives candidate scores from the saved native head results. An incorrect candidate fails guest verification. The GPU proof time, planner capacity and final recursive proof for this layout have yet to be measured.
+
+## Experimental decoder groups
+
+The `decoder-group` guest checks either two or nine consecutive layers of the same prepared request. It authenticates each layer through the existing decoder checker, requires an aligned first index and checks each output root against the next input root. Its public output is SHA-256 of the ASCII tag `qproof/decoder-group/v1`, the width as one byte, and the ordered 32-byte layer receipt digests. A client accepting group proofs must independently derive each expected digest from its checked layer roster and enroll the group program and corresponding recurser. The production coordinator still schedules 36 decoder leaves.
+
+| Layers per guest | Decoder leaves | All leaves including embedding and five head ranges | Input per decoder guest at 39 positions, K batched |
+|---:|---:|---:|---:|
+| 1 | 36 | 42 | 193.20 MiB |
+| 2 | 18 | 24 | 386.39 MiB |
+| 9 | 4 | 10 | 1,738.76 MiB |
+
+On the frozen 39-position request, native execution matched all 18 expected pair digests and all four expected nine-layer group digests. Skipping a layer or starting at a misaligned index rejected. The grouped guest compiled for ZisK, and its native entry point matched the independently computed first pair digest. Grouped GPU proofs and the grouped client/recursion path remain open.
+
+The packet sizes come from the prepared inputs. In the pinned ZisK fork, the input window is 2 GiB and the guest RAM region is 512 MiB. The guest reads input frames directly from that window. Temporary buffers use guest RAM and the default bump allocator retains their space. The prover also needs memory-tracking slots. Each limit needs its own measurement.
+
+To reproduce the native cross-check on both partitions, run from the repository root:
+
+```sh
+QPROOF_WORK="$WORK" cargo test --locked --release \
+  --manifest-path harness/negation-decoder/Cargo.toml --test groups -- --ignored --nocapture
+```
+
+Build the grouped ELF with the same toolchain, linker script and negation feature as layer-negation, using `--bin decoder-group`. Its input begins with one normal framed byte (2 or 9), followed by that many existing framed packets. To assemble the first two-layer input, use Bash:
+
+```sh
+{ printf '\001\000\000\000\000\000\000\000\002\000\000\000\000\000\000\000'
+  cat "$WORK"/inputs/layer{00,01}.stdin
+} > pair.stdin
+```
+
+The group experiment retains the per-layer weight checks, intermediate activation commitments and projection arithmetic. It targets the repeated cost of starting and finishing leaf proofs. Compare two single-layer proofs with one paired proof on the same backend before adopting wider groups. Record verified wall time, peak guest heap and the busiest memory-counter worker's slot usage.
+
+### CPU planner capacity at the pinned revision
+
+The frozen record contains 201,861,632 bytes of contiguous BF16 weights per layer across eleven tensors. Each is hashed in full. In ZisK revision `03acd848`, the CPU planner allocates a 128-byte block on the first access to each distinct aligned eight-byte address. Address bits 3 and 4 divide consecutive words evenly among four workers. The configured 6 GiB pool has 12,582,911 usable blocks per worker. Sources in the pinned ZisK tree are `state-machines/mem-cpp/cpp/mem_counter.cpp` (incr_counter) and `mem_config.hpp` (ADDR_MASK, MAX_SLOT_GB and ADDR_SLOTS).
+
+| Layers in guest | Minimum blocks per worker for weights | Minimum slot storage for weights across workers |
+|---:|---:|---:|
+| 1 | 6,308,176 | 3.01 GiB |
+| 2 | 12,616,352 | 6.02 GiB |
+| 9 | 56,773,584 | 27.07 GiB |
+
+These lower bounds follow from distinct addresses in the concatenated frames, before activations, code or addresses tracked across multiple chunks. **Two- and nine-layer inputs exceed the default CPU planner's capacity.** A larger input limit alone cannot resolve that. A higher-capacity planner or the GPU planner needs its own measurements. A different experiment could stream authenticated weights in tiles through reused guest addresses. That would require proving how the input enters memory and measuring how many additional blocks repeated touches across chunks consume.
+
+A separate full-decoder native survey of the 39-position request found that batch certificates settled 85.94B of 141.70B projection FMAs by weight (60.65%). Only 730,542 of 3,594,240 down-projection outputs certified. Selective batching and exact down projection are candidates for reducing the work *within* a group. Certificate verification consumes guest steps itself. This coverage does not measure a proof speedup.

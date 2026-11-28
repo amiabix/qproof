@@ -192,10 +192,31 @@ fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     Ok(bytes)
 }
 
-pub fn execute(mut packet: &[u8], sha: Sha, exact: ProjectBatch) -> Result<[u8; 32]> {
+pub fn execute(packet: &[u8], sha: Sha, exact: ProjectBatch) -> Result<[u8; 32]> {
+    Ok(run_layer(packet, sha, exact)?.digest)
+}
+
+struct Boundary {
+    digest: [u8; 32],
+    input: [u8; 32],
+    output: [u8; 32],
+    index: u32,
+}
+
+fn boundary(record: &[u8], outcome: Outcome) -> Boundary {
+    // execute_batched has validated this header and its index.
+    Boundary {
+        digest: pci_layer::digest_of(record, &outcome.receipt),
+        input: outcome.receipt.input,
+        output: outcome.receipt.output,
+        index: u32::from_le_bytes(record[104..108].try_into().unwrap()),
+    }
+}
+
+fn run_layer(mut packet: &[u8], sha: Sha, exact: ProjectBatch) -> Result<Boundary> {
     if packet.starts_with(pci_layer::MAGIC) {
         let outcome = pci_layer::execute_batched(packet, sha, exact)?;
-        return Ok(pci_layer::digest_of(packet, &outcome.receipt));
+        return Ok(boundary(packet, outcome));
     }
     if take(&mut packet, 8)? != MAGIC {
         return Err("decoder magic");
@@ -238,7 +259,36 @@ pub fn execute(mut packet: &[u8], sha: Sha, exact: ProjectBatch) -> Result<[u8; 
     if id != 7 || !packet.is_empty() {
         return Err("matrix count or trailing data");
     }
-    Ok(pci_layer::digest_of(record, &outcome.receipt))
+    Ok(boundary(record, outcome))
+}
+
+/// A verifier must derive this digest from the expected contiguous layer receipts.
+/// Read each existing frame in order without concatenating weights on the guest heap.
+pub fn execute_group<B: AsRef<[u8]>>(
+    width: u8,
+    mut next: impl FnMut() -> B,
+    sha: Sha,
+    exact: ProjectBatch,
+) -> Result<[u8; 32]> {
+    if !matches!(width, 2 | 9) {
+        return Err("unsupported decoder group width");
+    }
+    let mut public = b"qproof/decoder-group/v1".to_vec();
+    public.push(width);
+    let mut previous: Option<Boundary> = None;
+    for _ in 0..width {
+        let layer = run_layer(next().as_ref(), sha, exact)?;
+        if let Some(prev) = &previous {
+            if layer.index != prev.index + 1 || layer.input != prev.output {
+                return Err("disconnected decoder group");
+            }
+        } else if layer.index % u32::from(width) != 0 {
+            return Err("misaligned decoder group");
+        }
+        public.extend(layer.digest);
+        previous = Some(layer);
+    }
+    Ok(sha(&public))
 }
 
 /// Replay the actual layer so o, gate/up and down see their derived operands.

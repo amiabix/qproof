@@ -18,6 +18,18 @@ fn unframe(input: &[u8]) -> Result<&[u8], &'static str> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
+    if let [cmd, path] = args.as_slice() {
+        if cmd == "--check-packet" {
+            let bytes = fs::read(path)?;
+            let digest = pci_negation_decoder::execute(
+                unframe(&bytes)?,
+                sha,
+                &mut pci_layer::project_batch_bf16,
+            )?;
+            println!("{}", digest.map(|b| format!("{b:02x}")).concat());
+            return Ok(());
+        }
+    }
     let check_soft = args.last().is_some_and(|s| s == "--check-soft");
     let check = check_soft || args.last().is_some_and(|s| s == "--check");
     if check {
@@ -68,17 +80,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("decoder receipt differs from native exact outcome".into());
         }
     }
-    if let Some(packet) = packet {
+    let packet_hash: [u8; 32] = if let Some(packet) = packet {
         let mut output = fs::File::create_new(&args[1])?;
-        output.write_all(&(packet.len() as u64).to_le_bytes())?;
-        output.write_all(&packet)?;
-        output.write_all(&[0; 7][..(8 - packet.len() % 8) % 8])?;
+        let mut hasher = Sha256::new();
+        let length = (packet.len() as u64).to_le_bytes();
+        for bytes in [&length[..], &packet, &[0; 7][..(8 - packet.len() % 8) % 8]] {
+            output.write_all(bytes)?;
+            hasher.update(bytes);
+        }
         output.flush()?;
+        hasher.finalize().into()
     } else {
         fs::hard_link(&args[0], &args[1])?;
-    }
+        sha(&input)
+    };
     println!(
-        r#"{{"kind":"layer","index":{},"positions":{},"first_prediction":{},"predictions":{},"input":"{}","output":"{}","weights":"{}","digest":"{}","checked":{}}}"#,
+        r#"{{"kind":"layer","index":{},"positions":{},"first_prediction":{},"predictions":{},"input":"{}","output":"{}","weights":"{}","digest":"{}","stdin_sha256":"{}","checked":{}}}"#,
         u32::from_le_bytes(record[104..108].try_into()?),
         r.positions,
         r.first_prediction,
@@ -87,6 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         hex(r.output),
         hex(r.weights),
         hex(digest),
+        hex(packet_hash),
         check
     );
     Ok(())

@@ -164,6 +164,7 @@ fn prepare(
     place(&source.join("request.json"), &w.join("request.json"))?;
     for (i, name) in ns.iter().enumerate() {
         let input = w.join(format!("inputs/{name}.stdin"));
+        let mut checked_input_hash = None;
         let (receipt, digest) = if i == 0 {
             place(&source.join("wide/embed.stdin"), &input)?;
             let e = stages
@@ -187,6 +188,21 @@ fn prepare(
                     return Err(format!("wrong cached receipt for {name}").into());
                 }
                 place(&dir.join(format!("{name}.stdin")), &input)?;
+                if let Some(hash) = cached.get("stdin_sha256") {
+                    checked_input_hash =
+                        Some(hash.as_str().ok_or("invalid cached input hash")?.to_owned());
+                } else {
+                    // Older sidecars only identify the receipt. Replay the actual cached packet.
+                    let replay = tool("DECODER_PACK", "pack")
+                        .arg("--check-packet")
+                        .arg(&input)
+                        .output()?;
+                    if !replay.status.success()
+                        || Some(std::str::from_utf8(&replay.stdout)?.trim()) != e["digest"].as_str()
+                    {
+                        return Err(format!("cached packet replay disagrees for {name}").into());
+                    }
+                }
             } else {
                 let packed = tool("DECODER_PACK", "pack")
                     .arg(&raw)
@@ -249,7 +265,13 @@ fn prepare(
             format!("receipts/{name}"),
             "setup.json".into(),
         ] {
-            pins += &format!("{}  {path}\n", hash(&w.join(&path))?);
+            let actual = hash(&w.join(&path))?;
+            if path.starts_with("inputs/")
+                && checked_input_hash.as_ref().is_some_and(|h| h != &actual)
+            {
+                return Err(format!("cached packet checksum differs for {name}").into());
+            }
+            pins += &format!("{actual}  {path}\n");
         }
         fs::write(w.join(format!("pins/{name}.sha256")), pins)?;
     }

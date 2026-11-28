@@ -2,6 +2,8 @@
 
 For a public prompt, model release, decoding policy and prediction window, the claim is that the supplied token IDs are the unique greedy continuation under the release's lowest-ID tie rule. If another reply first differed at prediction j, both replies would have the same prefix there. Causal decoding would produce the same hidden state and the same greedy winner. The vocabulary check rules out that first difference. The client also enforces the first stop token or the requested reply-length limit.
 
+The saved request uses 42 leaves. Its prepared receipts pass the client checks. The experimental [two-layer guest](#losslessly-packed-decoder-pairs) would reduce this to 24 leaves. Its first GPU proof exhausted the memory planner, so the coordinator continues to schedule one decoder per leaf.
+
 ## What the verifier checks
 
 | Stage | Saved request | Evidence |
@@ -38,7 +40,7 @@ Use the frozen request directory with its request.json, wide run manifest, embed
 "$runner" emulate "$WORK" head-00000
 ```
 
-Use an absolute PCI_CLIENT path. ZISKEMU selects the emulator. The seven letters select exact (e) or batch (b) for Q, K, V, O, gate, up and down. This example batches K. The packer checks each decoder receipt against the saved native result. If the frozen run contains an embedding proof, preparation verifies its release role and digest and reuses it on success. Preparing once lets workers share the same packet files. For an already checked packet cache, set PREPARED_LAYERS to the folder with layerNN.stdin and layerNN.json, and pass prepared in place of the seven letters. Keep hardlinked source inputs immutable.
+Use an absolute PCI_CLIENT path. ZISKEMU selects the emulator. The seven letters select exact (e) or batch (b) for Q, K, V, O, gate, up and down. This example batches K. The packer checks each decoder receipt against the saved native result. If the frozen run contains an embedding proof, preparation verifies its release role and digest and reuses it on success. Preparing once lets workers share the same packet files. For an already checked packet cache, set PREPARED_LAYERS to the folder with layerNN.stdin and layerNN.json, and pass prepared in place of the seven letters. New packer sidecars include the SHA-256 of the framed input. Preparation checks that hash before publishing a cached packet. For older sidecars it uses DECODER_PACK to replay the packet and compare its receipt. Keep hardlinked source inputs immutable.
 
 On the proving host, set PROVE_CHILD to the absolute path of harness/f8-guests/prove-child.sh. Configure PROVER, PROVING_KEY, ZISK_HOME and AGGREGATE_HOST for the same backend. Set PCI_RECURSION_CIRCUITS to the absolute path of harness/client/recursion/circuits. Use program-setup to enroll the exact three program keys. Generate the winner recurser key independently before running workers:
 
@@ -156,3 +158,5 @@ For layers 0 and 1 of the frozen 39-position request, the packed input is 303,28
 On the first pair, raw and packed ASM execution both returned `7498e880fb9648e8db56906325d6118a72e956b4d194a51bddb2ed564c3b1504`, derived independently from the two frozen layer digests. The raw K-batched guest took 347.73 seconds and the packed exact guest took 350.31 seconds on the same host, one run each. A native counting allocator recorded 48,002,289 bytes of cumulative allocations inside the packed pair with the software dot backend, excluding the input packet. This measures allocation requests, not prover memory or memory-planner slots.
 
 On Omarchy's RTX 4080 Laptop, the packed GPU proof attempt was killed at the benchmark's 12 GiB host-memory cap during ASM service startup, after prover warm-up. The run produced no proof or measured planner peak. This cap is a property of the benchmark host. It does not establish the memory requirement of a verified pair.
+
+The November 28 RunPod L40S trial of the pair implementation at `f558e0c` used the same packed input and a 116 GiB host-memory limit. GPU warm-up and ASM service startup completed. During minimal-trace generation the GPU planner exceeded its 16,384-chunk limit and routed later chunks to the CPU. The run ended when CPU memory-counter worker 3 exhausted its slots. The 58 GiB shared-memory filesystem was also full, and the host recorded zero OOM kills. This trial produced zero verified decoder pairs. The 24-leaf layout remains experimental.

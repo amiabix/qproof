@@ -77,7 +77,7 @@ fn synthetic_pair_matches_legacy_group() {
     let q0 = f[4].start;
     let codes = q0 + 16 + 4096 * 2560;
     let code = (codes..f[4].end).find(|&i| packet[i] & 15 != 15).unwrap();
-    let cases: [(&str, Box<dyn Fn(&mut Vec<u8>)>, Result<(), &str>); 9] = [
+    let cases: [(&str, Box<dyn Fn(&mut Vec<u8>)>, Result<(), &str>); 11] = [
         ("magic", Box::new(|p| p[f[0].start] ^= 1), Err("pair magic")),
         ("q weight", Box::new(|p| p[q0 + 16] ^= 1), Ok(())),
         ("q exponent", Box::new(|p| p[q0] ^= 1), Ok(())),
@@ -85,6 +85,8 @@ fn synthetic_pair_matches_legacy_group() {
         ("table padding", Box::new(|p| p[q0 + 15] = 1), Err("packed tensor")),
         ("extra exception code", Box::new(|p| p[code] |= 15), Err("packed tensor")),
         ("missing last frame", Box::new(|p| p.truncate(f[19].start - 8)), Err("truncated decoder input")),
+        ("other suite", Box::new(|p| p[f[11].start + 40] ^= 1), Err("disconnected decoder group")),
+        ("other prediction window", Box::new(|p| p[f[11].start + 156] = 2), Err("disconnected decoder group")),
         ("other request", Box::new(|p| p[f[11].start + 72] ^= 1), Err("disconnected decoder group")),
         (
             "misaligned",

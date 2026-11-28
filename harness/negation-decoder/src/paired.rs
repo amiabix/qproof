@@ -20,7 +20,7 @@ use pci_layer::{FIXED, NORMS, PROJECTIONS, Sha, TENSOR_LEN};
 use qwen_common::bf16_value;
 
 pub const PAIR_MAGIC: &[u8; 8] = b"PCIPAIR1";
-/// Wider groups exceed the CPU planner's capacity (harness/full-reply/README.md).
+/// The paired guest commits exactly two layer receipts.
 const WIDTH: u8 = 2;
 /// Divides every projection's row count.
 const BLOCK_ROWS: usize = 16;
@@ -56,6 +56,7 @@ pub fn execute_pair<B: AsRef<[u8]>, D: DotF8>(
         WIDTH,
         || -> Result<Boundary> {
             let fixed = next();
+            let frame_is_first = previous.is_none();
             let (owned, frame);
             let x: &[u8] = match previous.take() {
                 Some(v) => {
@@ -92,7 +93,9 @@ pub fn execute_pair<B: AsRef<[u8]>, D: DotF8>(
                     Ok(())
                 },
             )?;
-            previous = Some(outcome.output.iter().flat_map(|v| v.to_le_bytes()).collect());
+            if frame_is_first {
+                previous = Some(outcome.output.iter().flat_map(|v| v.to_le_bytes()).collect());
+            }
             Ok(boundary(fixed, outcome))
         },
         sha,
@@ -178,26 +181,34 @@ pub fn next_frame<'a>(src: &mut &'a [u8]) -> Result<&'a [u8]> {
 }
 
 fn pack_tensor(out: &mut Vec<u8>, bf16: &[u8]) {
-    let w: Vec<u16> = bf16.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-    let mut counts = [0u64; 256];
-    for &w in &w {
-        counts[usize::from(w >> 7 & 255)] += 1;
+    // BF16 exponents straddle the two bytes. Scan the input in place so packing
+    // the down projection does not allocate another matrix or one code per weight.
+    let words = bf16.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let exponent = |w: u16| usize::from((w >> 7) & 255);
+    let mut counts = [0usize; 256];
+    for w in words.clone() {
+        counts[exponent(w)] += 1;
     }
     let mut table: Vec<u8> = (0..=255).collect();
     table.sort_by_key(|&e| std::cmp::Reverse(counts[usize::from(e)]));
-    table.truncate(15);
     let mut code = [15u8; 256];
-    for (c, &e) in table.iter().enumerate() {
-        code[usize::from(e)] = c as u8;
+    for (i, &e) in table[..15].iter().enumerate() {
+        code[usize::from(e)] = i as u8;
     }
-    let codes = w.iter().map(|&w| code[usize::from(w >> 7 & 255)]);
-    let mut packed = table.clone();
-    packed.push(0);
-    packed.extend(w.iter().map(|&w| (w >> 8 & 0x80) as u8 | (w & 0x7f) as u8));
-    let codes: Vec<u8> = codes.collect();
-    packed.extend(codes.chunks_exact(2).map(|c| c[0] | c[1] << 4));
-    packed.extend(w.iter().zip(&codes).filter(|&(_, &c)| c == 15).map(|(&w, _)| (w >> 7) as u8));
-    frame(out, &packed);
+    let exceptions: usize = table[15..].iter().map(|&e| counts[usize::from(e)]).sum();
+    let len = 16 + words.len() + words.len() / 2 + exceptions;
+    out.reserve(8 + len.next_multiple_of(8));
+    out.extend((len as u64).to_le_bytes());
+    out.extend_from_slice(&table[..15]);
+    out.push(0);
+    out.extend(words.clone().map(|w| (w >> 8 & 0x80) as u8 | (w & 0x7f) as u8));
+    for pair in bf16.chunks_exact(4) {
+        let lo = u16::from_le_bytes([pair[0], pair[1]]);
+        let hi = u16::from_le_bytes([pair[2], pair[3]]);
+        out.push(code[exponent(lo)] | (code[exponent(hi)] << 4));
+    }
+    out.extend(words.map(exponent).filter(|&e| code[e] == 15).map(|e| e as u8));
+    out.resize(out.len().next_multiple_of(8), 0);
 }
 
 /// [`execute_pair`] input for two consecutive v1 records.

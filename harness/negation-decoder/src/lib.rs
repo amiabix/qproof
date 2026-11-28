@@ -197,6 +197,8 @@ pub fn execute(packet: &[u8], sha: Sha, exact: ProjectBatch) -> Result<[u8; 32]>
 }
 
 struct Boundary {
+    suite: [u8; 32],
+    predictions: u32,
     digest: [u8; 32],
     input: [u8; 32],
     output: [u8; 32],
@@ -204,8 +206,10 @@ struct Boundary {
 }
 
 fn boundary(record: &[u8], outcome: Outcome) -> Boundary {
-    // execute_batched has validated this header and its index.
+    // Both layer executors validate the fixed header before returning an outcome.
     Boundary {
+        suite: record[40..72].try_into().unwrap(),
+        predictions: outcome.receipt.predictions,
         digest: pci_layer::digest_of(record, &outcome.receipt),
         input: outcome.receipt.input,
         output: outcome.receipt.output,
@@ -284,7 +288,12 @@ fn group(width: u8, mut layer: impl FnMut() -> Result<Boundary>, sha: Sha) -> Re
     for _ in 0..width {
         let layer = layer()?;
         if let Some(prev) = &previous {
-            if layer.index != prev.index + 1 || layer.input != prev.output {
+            // The activation root binds the model, request, positions and layer index.
+            if layer.index != prev.index + 1
+                || layer.input != prev.output
+                || layer.suite != prev.suite
+                || layer.predictions != prev.predictions
+            {
                 return Err("disconnected decoder group");
             }
         } else if layer.index % u32::from(width) != 0 {

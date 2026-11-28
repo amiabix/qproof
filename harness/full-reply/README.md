@@ -119,3 +119,17 @@ The frozen record contains 201,861,632 bytes of contiguous BF16 weights per laye
 These lower bounds follow from distinct addresses in the concatenated frames, before activations, code or addresses tracked across multiple chunks. **Two- and nine-layer inputs exceed the default CPU planner's capacity.** A larger input limit alone cannot resolve that. A higher-capacity planner or the GPU planner needs its own measurements. A different experiment could stream authenticated weights in tiles through reused guest addresses. That would require proving how the input enters memory and measuring how many additional blocks repeated touches across chunks consume.
 
 A separate full-decoder native survey of the 39-position request found that batch certificates settled 85.94B of 141.70B projection FMAs by weight (60.65%). Only 730,542 of 3,594,240 down-projection outputs certified. Selective batching and exact down projection are candidates for reducing the work *within* a group. Certificate verification consumes guest steps itself. This coverage does not measure a proof speedup.
+
+### Can a polynomial or a winner margin reduce decoder work?
+
+Native experiments on the saved 39-position request gave three results.
+
+* A polynomial sum-check represented the 39,936 encoded integer dot products of layer 0's K projection in 12 quadratic rounds. The honest calculation passed and changing one sum by one failed. The diagnostic uses a fixed challenge tape and reads the inputs to check the terminal evaluations. A deployed protocol would need binding commitments, authenticated openings and verifier challenges. Ordered FP32 accumulation is a separate obligation. For example, one lane accumulating the three products 16,777,216, 1 and −16,777,216 rounds to zero, while their integer sum is one.
+* Across all seven projections in all 36 layers, exact fallback covered 12,858,878 of 43,130,880 output pairs. The union of rows touched by those pairs contained 7,104,575,488 of 7,266,631,680 projection weight bytes. The percentages use different denominators. The row count measures the footprint of the existing replay algorithm.
+* With the recorded input to the final layer, the native winner-margin diagnostic bounded the last down projection, residual, final normalization and vocabulary comparison. Refining 16 down-projection coordinates at prediction nine left one unresolved rival. Refining 32 cleared every rival across all 12 predictions. Substituting the archived wrong token at prediction nine with the same budget left 552 rivals unresolved. This diagnostic still reads the weights and assumes the upstream activations. A full proof must authenticate both and link the preceding computation.
+
+![Measured replay footprint by decoder layer and unresolved rivals at each tested refinement budget](decoder-curves.png)
+
+To replay the first two experiments, point PCI_RECORD_DIR at the archived projection captures and QPROOF_WORK at the prepared request package, then run
+`cargo test --release --manifest-path harness/negation-decoder/Cargo.toml --lib -- --ignored --nocapture`
+with both variables exported. The two test names are `matrix_sumcheck::layer_zero_key_projection` and `fallback_rows::frozen_request`. The final-layer experiment uses the native decoder-tail diagnostic with arguments `RUN_DIR batch22 all 32 8`.

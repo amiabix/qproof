@@ -425,3 +425,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod fallback_rows;
+#[cfg(test)]
+mod matrix_sumcheck;
